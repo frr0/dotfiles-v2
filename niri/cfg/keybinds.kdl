@@ -106,6 +106,12 @@ binds {
     Mod+CTRL+Shift+WheelScrollDown      { move-column-right; }
     Mod+CTRL+Shift+WheelScrollUp        { move-column-left; }
 
+    // ─── Mouse Buttons ───
+    // Keep Mod so back/forward and middle click still work in apps
+    Mod+MouseBack                       repeat=false { toggle-overview; }
+    Mod+MouseForward                    repeat=false { maximize-column; }
+    Mod+MouseMiddle                     repeat=false { close-window; }
+
     Mod+1                               { focus-workspace 1; }
     Mod+2                               { focus-workspace 2; }
     Mod+3                               { focus-workspace 3; }
