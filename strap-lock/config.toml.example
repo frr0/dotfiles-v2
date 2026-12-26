@@ -1,0 +1,7 @@
+# Copy to ~/.config/strap-lock/config.toml
+# The wearable must already be paired: bluetoothctl devices Paired
+address = "AA:BB:CC:DD:EE:FF"
+
+# Optional, defaults shown (dBm, closer to 0 is stronger)
+# unlock_rssi = -72
+# away_rssi = -85

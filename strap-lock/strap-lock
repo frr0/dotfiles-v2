@@ -1,0 +1,371 @@
+#!/usr/bin/python3
+"""Lock the session when a paired BLE wearable leaves, unlock it on return.
+
+The wearable counts as present only after the link is encrypted with the stored
+bonding key, so cloning its address is not enough. Every failure ends in the
+normal password prompt.
+
+Usage: strap-lock daemon | idle | active | probe
+"""
+
+import errno
+import fcntl
+import logging
+import os
+import socket
+import statistics
+import struct
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+
+log = logging.getLogger("strap-lock")
+
+NEAR, WEAK, AWAY, ERROR = "near", "weak", "away", "error"
+
+SOL_BLUETOOTH, BT_SECURITY, BT_SECURITY_MEDIUM = 274, 4, 2
+SOL_HCI, HCI_FILTER, HCIGETCONNLIST = 0, 2, 0x800448D4
+LE_LINK, LM_ENCRYPT, ATT_CID = 0x80, 0x0004, 4
+ADDRESS_TYPES = {"public": 1, "random": 2}
+READ_RSSI = 0x1405
+AWAY_ERRNOS = {errno.ETIMEDOUT, errno.EHOSTDOWN, errno.EHOSTUNREACH}
+
+
+@dataclass(frozen=True)
+class Config:
+    address: str
+    adapter: int = 0
+    unlock_rssi: int = -72  # stronger than this: close enough to unlock
+    away_rssi: int = -85  # weaker than this: treated as out of range
+    connect_timeout: int = 12
+    idle_interval: int = 120  # between checks while idle and present
+    retry_interval: int = 10  # between checks after a miss
+    idle_misses: int = 2  # misses before locking
+    away_misses: int = 3  # misses before a manual lock may auto-unlock
+
+
+def load_config() -> Config:
+    base = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    with open(base / "strap-lock" / "config.toml", "rb") as f:
+        return Config(**tomllib.load(f))
+
+
+def classify(rssi: float, cfg: Config) -> str:
+    if rssi >= cfg.unlock_rssi:
+        return NEAR
+    return WEAK if rssi >= cfg.away_rssi else AWAY
+
+
+# --- Bluetooth ---------------------------------------------------------------
+
+
+def addresses(cfg: Config):
+    """Return the local and remote ATT addresses, refusing an unbonded wearable.
+
+    Without a stored key the kernel could pair again with an impostor.
+    """
+    adapter = f"/org/bluez/hci{cfg.adapter}"
+    device = f"{adapter}/dev_{cfg.address.upper().replace(':', '_')}"
+    if not dbus_get("org.bluez", device, "org.bluez.Device1", "Bonded"):
+        raise OSError(errno.EACCES, "wearable is not bonded")
+    kind = dbus_get("org.bluez", device, "org.bluez.Device1", "AddressType")
+    local = dbus_get("org.bluez", adapter, "org.bluez.Adapter1", "Address")
+    return (local, 0, ATT_CID, ADDRESS_TYPES["public"]), (cfg.address, 0, ATT_CID, ADDRESS_TYPES[kind])
+
+
+def find_link(hci, cfg: Config):
+    """Return (handle, link_mode) of the LE link to the wearable, or None."""
+    buf = bytearray(struct.pack("HH", cfg.adapter, 10) + bytes(160))
+    fcntl.ioctl(hci.fileno(), HCIGETCONNLIST, buf)
+    for i in range(struct.unpack_from("HH", buf)[1]):
+        handle, addr, kind, _, _, mode = struct.unpack_from("<H6sBBHI", buf, 4 + 16 * i)
+        if kind == LE_LINK and addr[::-1].hex(":").upper() == cfg.address.upper():
+            return handle, mode
+    return None
+
+
+def read_rssi(hci, handle: int) -> int:
+    hci.send(struct.pack("<BHBH", 1, READ_RSSI, 2, handle))
+    deadline = time.monotonic() + 2
+    while time.monotonic() < deadline:
+        data = hci.recv(260)
+        if len(data) >= 10 and data[4:6] == struct.pack("<H", READ_RSSI):
+            status, got, rssi = struct.unpack_from("<BHb", data, 6)
+            if got == handle:
+                if status or rssi == 127:
+                    raise OSError(errno.EIO, "RSSI unavailable")
+                return rssi
+    raise OSError(errno.EIO, "no RSSI reply")
+
+
+def probe(cfg: Config) -> tuple[str, float | None]:
+    """Connect, require encryption with the bonding key, measure the signal."""
+    try:
+        local, remote = addresses(cfg)
+        with (
+            socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI) as hci,
+            socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP) as link,
+        ):
+            hci.settimeout(2)
+            # Only "command complete" events for READ_RSSI.
+            hci.setsockopt(
+                SOL_HCI, HCI_FILTER, struct.pack("<IIIH2x", 1 << 4, 1 << 0x0E, 0, READ_RSSI)
+            )
+            hci.bind((cfg.adapter,))
+            link.settimeout(cfg.connect_timeout)
+            link.bind(local)
+            try:
+                link.connect(remote)
+            except TimeoutError:
+                return AWAY, None
+            except OSError as e:
+                if e.errno in AWAY_ERRNOS:
+                    return AWAY, None
+                raise
+            # Must be requested after connecting: the kernel ignores it before.
+            link.setsockopt(SOL_BLUETOOTH, BT_SECURITY, struct.pack("BB", BT_SECURITY_MEDIUM, 0))
+            deadline = time.monotonic() + 4
+            while True:
+                found = find_link(hci, cfg)
+                if found and found[1] & LM_ENCRYPT:
+                    break
+                if not found or time.monotonic() > deadline:
+                    raise OSError(errno.EACCES, "link was not encrypted")
+                time.sleep(0.1)
+            samples = []
+            for _ in range(5):
+                samples.append(read_rssi(hci, found[0]))
+                time.sleep(0.1)
+            rssi = statistics.median(samples)
+            return classify(rssi, cfg), rssi
+    except Exception as e:  # noqa: BLE001 - any surprise must fall back to the password
+        log.warning("probe failed: %s", e)
+        return ERROR, None
+
+
+# --- Policy ------------------------------------------------------------------
+
+
+class Policy:
+    """Decides when to lock and unlock. No I/O, so it can be tested alone."""
+
+    def __init__(self, cfg: Config, locked: bool, sleep_offset: float):
+        self.cfg = cfg
+        self.idle = False
+        self.locked = locked
+        self.locking = False
+        self.armed = False  # auto-unlock allowed for the current lock
+        self.misses = 0
+        self.sleep_offset = sleep_offset
+        self.generation = 0  # changes whenever a running probe becomes stale
+
+    def set_idle(self, idle: bool):
+        if idle != self.idle:
+            self.idle = idle
+            if not self.locked:
+                self.misses = 0
+                self.locking = False
+                self.generation += 1
+
+    def set_locked(self, locked: bool, sleep_offset: float):
+        if locked == self.locked:
+            return
+        self.locked = locked
+        self.armed = locked and self.locking
+        self.locking = False
+        self.misses = 0
+        self.sleep_offset = sleep_offset
+        self.generation += 1
+
+    def slept(self, sleep_offset: float) -> bool:
+        return sleep_offset - self.sleep_offset > 1
+
+    def wants_probe(self, sleep_offset: float) -> bool:
+        return not self.slept(sleep_offset) if self.locked else self.idle
+
+    def result(self, state: str, generation: int, sleep_offset: float):
+        """Return (action, seconds until the next probe)."""
+        cfg = self.cfg
+        if generation != self.generation:
+            return None, 0
+        if self.locked:
+            if self.slept(sleep_offset):
+                return None, 0  # suspended while locked: password only
+            if self.armed:
+                if state == NEAR:
+                    return "unlock", cfg.retry_interval
+                return None, {WEAK: 20, ERROR: 30}.get(state, 3)
+            # Locked by hand: the wearable has to leave first. Errors prove nothing.
+            self.misses = self.misses + 1 if state == AWAY else 0
+            if self.misses >= cfg.away_misses:
+                self.armed = True
+            return None, cfg.retry_interval if state == AWAY else 60
+        if not self.idle:
+            return None, 0
+        if state in (NEAR, WEAK):
+            self.misses = 0
+            self.locking = False  # an earlier lock attempt failed
+            return None, cfg.idle_interval
+        self.misses += 1
+        if self.misses >= cfg.idle_misses:
+            self.locking = True
+            return "lock", cfg.retry_interval
+        return None, cfg.retry_interval
+
+
+# --- Daemon ------------------------------------------------------------------
+
+
+def dbus_call(name, path, iface, method, args=None):
+    from gi.repository import Gio
+
+    bus = Gio.bus_get_sync(Gio.BusType.SYSTEM)
+    return bus.call_sync(name, path, iface, method, args, None, 0, 5000, None).unpack()
+
+
+def dbus_get(name, path, iface, prop):
+    from gi.repository import GLib
+
+    args = GLib.Variant("(ss)", (iface, prop))
+    return dbus_call(name, path, "org.freedesktop.DBus.Properties", "Get", args)[0]
+
+
+def sleep_offset() -> float:
+    """Total time spent suspended since boot."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.clock_gettime(time.CLOCK_MONOTONIC)
+
+
+def socket_path() -> str:
+    return os.path.join(os.environ["XDG_RUNTIME_DIR"], "strap-lock.sock")
+
+
+LOGIN = "org.freedesktop.login1"
+
+
+class Daemon:
+    def __init__(self, cfg: Config):
+        from gi.repository import Gio
+
+        self.cfg = cfg
+        user = f"/org/freedesktop/login1/user/_{os.getuid()}"
+        self.session_id, self.session = dbus_get(LOGIN, user, f"{LOGIN}.User", "Display")
+        if not self.session_id:
+            raise RuntimeError("no graphical session")
+        self.cond = threading.Condition()
+        # Subscribe before reading the state; run() delivers what arrives meanwhile.
+        Gio.bus_get_sync(Gio.BusType.SYSTEM).signal_subscribe(
+            LOGIN, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            self.session, None, 0, self.on_session_changed)
+        self.policy = Policy(cfg, self.locked_hint(), sleep_offset())
+
+    def locked_hint(self) -> bool:
+        return dbus_get(LOGIN, self.session, f"{LOGIN}.Session", "LockedHint")
+
+    def on_session_changed(self, _bus, _sender, _path, _iface, _signal, params):
+        changed = params.unpack()[1]
+        if "LockedHint" in changed:
+            with self.cond:
+                self.policy.set_locked(changed["LockedHint"], sleep_offset())
+                self.cond.notify_all()
+
+    def serve(self):
+        path = socket_path()
+        Path(path).unlink(missing_ok=True)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
+            server.bind(path)
+            os.chmod(path, 0o600)
+            server.listen()
+            while True:
+                client, _ = server.accept()
+                with client:
+                    try:
+                        client.settimeout(1)
+                        command = client.recv(16)
+                        if command in (b"idle", b"active"):
+                            with self.cond:
+                                self.policy.set_idle(command == b"idle")
+                                self.cond.notify_all()
+                            client.sendall(b"ok")
+                    except OSError as e:
+                        log.warning("control client: %s", e)
+
+    def work(self):
+        while True:
+            with self.cond:
+                while not self.policy.wants_probe(sleep_offset()):
+                    self.cond.wait()
+                generation = self.policy.generation
+            state, rssi = probe(self.cfg)
+            with self.cond:
+                action, delay = self.policy.result(state, generation, sleep_offset())
+                log.info("%s rssi=%s locked=%s armed=%s action=%s",
+                         state, rssi, self.policy.locked, self.policy.armed, action)
+                # Run under the lock so a manual lock cannot slip in between.
+                if action:
+                    self.act(action)
+                if self.policy.generation == generation and delay:
+                    self.cond.wait_for(lambda g=generation: self.policy.generation != g, delay)
+
+    def act(self, action: str):
+        try:
+            if action == "lock":
+                subprocess.run(["noctalia", "msg", "session", "lock"], check=True, timeout=5)
+            else:
+                from gi.repository import GLib
+
+                dbus_call(LOGIN, "/org/freedesktop/login1", f"{LOGIN}.Manager",
+                          "UnlockSession", GLib.Variant("(s)", (self.session_id,)))
+        except Exception as e:  # noqa: BLE001 - retried after the next probe
+            log.error("%s failed: %s", action, e)
+
+    def run(self):
+        from gi.repository import GLib
+
+        for target in (self.serve, self.work):
+            threading.Thread(target=self.guard, args=(target,), daemon=True).start()
+        GLib.MainLoop().run()
+
+    @staticmethod
+    def guard(target):
+        """Exit on an unexpected crash, so swayidle falls back to plain locking."""
+        try:
+            target()
+        except BaseException:
+            log.exception("worker crashed")
+            os._exit(1)
+
+
+def send(command: str) -> int:
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(2)
+            s.connect(socket_path())
+            s.sendall(command.encode())
+            return 0 if s.recv(2) == b"ok" else 1
+    except OSError as e:
+        print(f"strap-lock: daemon not reachable: {e}", file=sys.stderr)
+        return 1
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    command = sys.argv[1] if len(sys.argv) == 2 else ""
+    if command in ("idle", "active"):
+        return send(command)
+    if command == "probe":
+        state, rssi = probe(load_config())
+        print(state, rssi)
+        return 0 if state == NEAR else 1
+    if command == "daemon":
+        Daemon(load_config()).run()
+        return 0
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

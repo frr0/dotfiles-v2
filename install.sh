@@ -68,6 +68,7 @@ Managed Dotfiles:
   • niri/*                 -> ~/.config/niri/{config.kdl,cfg/*.kdl}
   • noctalia/*             -> ~/.config/noctalia/config.toml & ~/.local/state/noctalia/settings.toml
   • swayidle/config        -> ~/.config/swayidle/config
+  • strap-lock/            -> ~/.local/bin/ & ~/.config/systemd/user/
 
 Any existing files are safely backed up to ~/.dotfiles_backup/<timestamp>/
 before symlinks are created.
@@ -638,6 +639,8 @@ LINKS=(
 
     # Screensaver / Idle
     "swayidle/config:${HOME}/.config/swayidle/config"
+    "strap-lock/strap-lock:${HOME}/.local/bin/strap-lock"
+    "strap-lock/strap-lock.service:${HOME}/.config/systemd/user/strap-lock.service"
 
     # AI Agents & Antigravity (MCP Servers & Skills)
     "agents/mcp_config.json:${HOME}/.gemini/config/mcp_config.json"
