@@ -29,7 +29,8 @@ NEAR, WEAK, AWAY, ERROR = "near", "weak", "away", "error"
 
 SOL_BLUETOOTH, BT_SECURITY, BT_SECURITY_MEDIUM = 274, 4, 2
 SOL_HCI, HCI_FILTER, HCIGETCONNLIST = 0, 2, 0x800448D4
-LE_LINK, LM_ENCRYPT, ATT_CID, LE_PUBLIC = 0x80, 0x0004, 4, 1
+LE_LINK, LM_ENCRYPT, ATT_CID = 0x80, 0x0004, 4
+ADDRESS_TYPES = {"public": 1, "random": 2}
 READ_RSSI = 0x1405
 AWAY_ERRNOS = {errno.ETIMEDOUT, errno.EHOSTDOWN, errno.EHOSTUNREACH}
 
@@ -62,8 +63,18 @@ def classify(rssi: float, cfg: Config) -> str:
 # --- Bluetooth ---------------------------------------------------------------
 
 
-def adapter_address(index: int) -> str:
-    return dbus_get("org.bluez", f"/org/bluez/hci{index}", "org.bluez.Adapter1", "Address")
+def addresses(cfg: Config):
+    """Return the local and remote ATT addresses, refusing an unbonded wearable.
+
+    Without a stored key the kernel could pair again with an impostor.
+    """
+    adapter = f"/org/bluez/hci{cfg.adapter}"
+    device = f"{adapter}/dev_{cfg.address.upper().replace(':', '_')}"
+    if not dbus_get("org.bluez", device, "org.bluez.Device1", "Bonded"):
+        raise OSError(errno.EACCES, "wearable is not bonded")
+    kind = dbus_get("org.bluez", device, "org.bluez.Device1", "AddressType")
+    local = dbus_get("org.bluez", adapter, "org.bluez.Adapter1", "Address")
+    return (local, 0, ATT_CID, ADDRESS_TYPES["public"]), (cfg.address, 0, ATT_CID, ADDRESS_TYPES[kind])
 
 
 def find_link(hci, cfg: Config):
@@ -94,6 +105,7 @@ def read_rssi(hci, handle: int) -> int:
 def probe(cfg: Config) -> tuple[str, float | None]:
     """Connect, require encryption with the bonding key, measure the signal."""
     try:
+        local, remote = addresses(cfg)
         with (
             socket.socket(socket.AF_BLUETOOTH, socket.SOCK_RAW, socket.BTPROTO_HCI) as hci,
             socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP) as link,
@@ -105,9 +117,9 @@ def probe(cfg: Config) -> tuple[str, float | None]:
             )
             hci.bind((cfg.adapter,))
             link.settimeout(cfg.connect_timeout)
-            link.bind((adapter_address(cfg.adapter), 0, ATT_CID, LE_PUBLIC))
+            link.bind(local)
             try:
-                link.connect((cfg.address, 0, ATT_CID, LE_PUBLIC))
+                link.connect(remote)
             except TimeoutError:
                 return AWAY, None
             except OSError as e:
@@ -186,7 +198,7 @@ class Policy:
             if self.armed:
                 if state == NEAR:
                     return "unlock", cfg.retry_interval
-                return None, 20 if state == WEAK else 3
+                return None, {WEAK: 20, ERROR: 30}.get(state, 3)
             # Locked by hand: the wearable has to leave first. Errors prove nothing.
             self.misses = self.misses + 1 if state == AWAY else 0
             if self.misses >= cfg.away_misses:
@@ -196,6 +208,7 @@ class Policy:
             return None, 0
         if state in (NEAR, WEAK):
             self.misses = 0
+            self.locking = False  # an earlier lock attempt failed
             return None, cfg.idle_interval
         self.misses += 1
         if self.misses >= cfg.idle_misses:
@@ -235,12 +248,18 @@ LOGIN = "org.freedesktop.login1"
 
 class Daemon:
     def __init__(self, cfg: Config):
+        from gi.repository import Gio
+
         self.cfg = cfg
         user = f"/org/freedesktop/login1/user/_{os.getuid()}"
         self.session_id, self.session = dbus_get(LOGIN, user, f"{LOGIN}.User", "Display")
         if not self.session_id:
             raise RuntimeError("no graphical session")
         self.cond = threading.Condition()
+        # Subscribe before reading the state; run() delivers what arrives meanwhile.
+        Gio.bus_get_sync(Gio.BusType.SYSTEM).signal_subscribe(
+            LOGIN, "org.freedesktop.DBus.Properties", "PropertiesChanged",
+            self.session, None, 0, self.on_session_changed)
         self.policy = Policy(cfg, self.locked_hint(), sleep_offset())
 
     def locked_hint(self) -> bool:
@@ -278,7 +297,7 @@ class Daemon:
         while True:
             with self.cond:
                 while not self.policy.wants_probe(sleep_offset()):
-                    self.cond.wait(30)
+                    self.cond.wait()
                 generation = self.policy.generation
             state, rssi = probe(self.cfg)
             with self.cond:
@@ -304,11 +323,8 @@ class Daemon:
             log.error("%s failed: %s", action, e)
 
     def run(self):
-        from gi.repository import Gio, GLib
+        from gi.repository import GLib
 
-        Gio.bus_get_sync(Gio.BusType.SYSTEM).signal_subscribe(
-            LOGIN, "org.freedesktop.DBus.Properties", "PropertiesChanged",
-            self.session, None, 0, self.on_session_changed)
         for target in (self.serve, self.work):
             threading.Thread(target=self.guard, args=(target,), daemon=True).start()
         GLib.MainLoop().run()

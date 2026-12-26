@@ -3,6 +3,7 @@ import unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
+from unittest import mock
 
 sys.dont_write_bytecode = True
 loader = SourceFileLoader("strap_lock", str(Path(__file__).with_name("strap-lock")))
@@ -44,6 +45,18 @@ class PolicyTest(unittest.TestCase):
         p = self.policy()
         p.set_idle(True)
         self.assertEqual(self.feed(p, *[sl.AWAY] * 3), [None, "lock", "lock"])
+
+    def test_manual_lock_after_failed_auto_lock_is_not_armed(self):
+        for state in (sl.NEAR, sl.WEAK):
+            p = self.policy()
+            p.set_idle(True)
+            self.assertEqual(self.feed(p, sl.AWAY, sl.AWAY, state), [None, "lock", None])
+            p.set_locked(True, 0)
+            self.assertEqual(self.feed(p, sl.NEAR), [None])
+
+    def test_errors_back_off_while_waiting_to_unlock(self):
+        p = self.auto_locked()
+        self.assertGreaterEqual(p.result(sl.ERROR, p.generation, 0)[1], 30)
 
     def test_auto_lock_unlocks_only_when_near(self):
         p = self.auto_locked()
@@ -96,6 +109,18 @@ class PolicyTest(unittest.TestCase):
     def test_classify(self):
         self.assertEqual([sl.classify(r, CFG) for r in (-50, -72, -80, -90)],
                          [sl.NEAR, sl.NEAR, sl.WEAK, sl.AWAY])
+
+
+class ProbeTest(unittest.TestCase):
+    def test_unbonded_device_is_an_error(self):
+        props = {"Address": "00:00:00:00:00:00", "Bonded": False, "AddressType": "public"}
+        with (
+            mock.patch.object(sl, "dbus_get", lambda _n, _p, _i, prop: props[prop]),
+            mock.patch.object(sl.socket, "socket") as sock,
+            self.assertLogs("strap-lock", "WARNING"),
+        ):
+            self.assertEqual(sl.probe(CFG), (sl.ERROR, None))
+            sock.return_value.__enter__.return_value.connect.assert_not_called()
 
 
 if __name__ == "__main__":

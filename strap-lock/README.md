@@ -18,8 +18,8 @@ strength is only a rough distance: this is meant for a home machine.
 2. Copy `config.toml.example` to `~/.config/strap-lock/config.toml` and set `address`.
 3. Check it with `strap-lock probe`.
 4. Run `systemctl --user enable --now strap-lock.service`.
-5. In `swayidle/config`, replace the plain lock timeout with the line below. It
-   still locks if the daemon is not running.
+5. In `swayidle/config`, replace only the plain lock timeout with the line below and
+   keep the separate monitor power lines. It still locks if the daemon is not running.
 
 ```
 timeout 300 '$HOME/.local/bin/strap-lock idle || noctalia msg session lock' resume '$HOME/.local/bin/strap-lock active'
